@@ -413,8 +413,10 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c, const SE3* se
     };
 
     // Balanced submap sizes: target [-10, +10] stride 2 (~+-20 m), causal source [-6, 0] stride 1 (~12 m).
+    const SE3 T_12_init = kf1->GetOptPose().inverse() * kf2->GetOptPose();
+    if (T_12_init.translation().head<2>().norm() > kMaxAlignedPairDist + max_corr_trans) return;
     const int span = live ? 2 : (seed ? 14 : 10);
-    CloudPtr submap_kf1 = build_local_submap(kf1_id, -span, span, 2, max_kf1_neighbor);
+    CloudPtr submap_kf1 = build_local_submap(kf1_id, -span, span, seed ? 1 : 2, max_kf1_neighbor);
     CloudPtr submap_kf2 = build_local_submap(kf2_id, live ? -1 : (seed ? -2 : -6), 0, 1, kf2_id);
     if (StopRegistration()) return;
 
@@ -422,8 +424,16 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c, const SE3* se
         return;
     }
 
-    // Initialize from optimized relative pose so prior loop closures warm-start future ones.
-    const SE3 T_12_init = kf1->GetOptPose().inverse() * kf2->GetOptPose();
+    if (seed) {
+        // Confirm a late match on the near field. Distant returns are often
+        // visible on one pass only. Use the same radius in each sensor frame,
+        // independent of the proposed alignment and its residuals.
+        for (const auto& cloud : {submap_kf1, submap_kf2}) {
+            cloud->erase(std::remove_if(cloud->begin(), cloud->end(), [](const auto& p) {
+                return p.getVector3fMap().squaredNorm() > kMaxAlignedPairDist * kMaxAlignedPairDist;
+            }), cloud->end());
+        }
+    }
     LOG(INFO) << "lc initial " << c.idx1_ << "->" << c.idx2_ << " xyz=" << T_12_init.translation().transpose()
               << ", path=" << path_len << ", max_corr=" << max_corr_trans;
 
@@ -751,6 +761,7 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c, const SE3* se
     const double corr_t_chk = corr.translation().norm();
     const double corr_r_chk = corr.so3().log().norm() * 180.0 / M_PI;
     // Reject 1D featureless corridor sliding on large corrections using horizontal 2D normal observability.
+    if (seed && (!icp_res.ok || icp_res.rms > 0.10)) return;
     if (icp_res.ok && (corr_t_chk > kSmallCorrTransTh || corr_r_chk > kSmallCorrRotDegTh) &&
         icp_res.horiz_eig_ratio < 0.035 && icp_res.horiz_eig_min < 6.0) {
         LOG(INFO) << "lc reject 1D-degenerate " << c.idx1_ << "->" << c.idx2_
@@ -1096,7 +1107,10 @@ void LoopClosing::VerifyPendingRevisit() {
         const SE3 seed = pose(nearest).inverse() * predicted;
         LoopCandidate peer(nearest, j);
         ComputeForCandidate(peer, &seed);
-        if (StopRegistration() || peer.overlap_ < 0.62 || peer.ndt_score_ < 1.5) continue;
+        const SE3 predicted_rel = all_keyframes_[nearest]->GetOptPose().inverse() * all_keyframes_[j]->GetOptPose();
+        const double rotation = (predicted_rel.inverse() * peer.Tij_).so3().log().norm();
+        if (StopRegistration() || peer.overlap_ < (rotation > 6 * M_PI / 180 ? 0.72 : 0.62) ||
+            peer.ndt_score_ < 1.5) continue;
         pending_loops_.push_back(peer);
         candidates_ = {anchor};
         ApplyLoopConstraints(anchor.idx2_);

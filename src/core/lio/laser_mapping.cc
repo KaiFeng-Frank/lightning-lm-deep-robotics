@@ -159,11 +159,7 @@ void LaserMapping::ProcessIMU(const lightning::IMUPtr &imu) {
 
     if (p_imu_->IsIMUInited() && !flg_first_scan_) {
         /// 更新最新imu状态
-        const double dt = timestamp - kf_imu_.GetX().timestamp_;
-        if (dt > 0) {
-            kf_imu_.Predict(dt, p_imu_->Q_, imu->angular_velocity, imu->linear_acceleration);
-            kf_imu_.SetTime(timestamp);
-        }
+        PredictLatest(*imu);
 
         // LOG(INFO) << "newest wrt lidar: " << timestamp - kf_.GetX().timestamp_;
 
@@ -204,10 +200,18 @@ bool LaserMapping::RunSynchronized(const MeasureGroup& input) {
     p_imu_->SetUsePhysicalMemsBounds(has_real_point_timestamps_.load());
     p_imu_->Process(measures_, kf_, scan_undistort_);
 
-    if (scan_undistort_->empty() || (scan_undistort_ == nullptr)) {
+    if (!scan_undistort_ || scan_undistort_->empty()) {
         if (imu_was_initialized) LOG(WARNING) << "No point, skip this scan!";
         else LOG(INFO) << "Initializing IMU; waiting for the first deskewed scan";
         return false;
+    }
+
+    const double scan_gap = last_scan_end_ > 0 ? lidar_end_time_ - last_scan_end_ : 0.0;
+    last_scan_end_ = lidar_end_time_;
+    missing_imu_ |= p_imu_->HadImuGap();
+    if (scan_gap > 0.45) {
+        LOG(WARNING) << "LiDAR coverage gap " << scan_gap << " s, missing IMU=" << missing_imu_;
+        recovery_remaining_ = 2;
     }
 
     /// the first scan
@@ -258,7 +262,8 @@ bool LaserMapping::RunSynchronized(const MeasureGroup& input) {
     flg_EKF_inited_ = (measures_.lidar_begin_time_ - first_lidar_time_) >= fasterlio::INIT_TIME;
 
     /// downsample
-    scan_down_body_ = VoxelGrid(scan_undistort_, voxel_scan_.getLeafSize()[0]);
+    Timer::Evaluate([&] { scan_down_body_ = VoxelGrid(scan_undistort_, voxel_scan_.getLeafSize()[0]); },
+                    "Scan voxel filter");
 
     int cur_pts = scan_down_body_->size();
     if (cur_pts < 5) {
@@ -276,6 +281,9 @@ bool LaserMapping::RunSynchronized(const MeasureGroup& input) {
     scan_down_world_->resize(cur_pts);
     nearest_points_.resize(cur_pts);
 
+    bool accepted = false;
+    const bool degraded = missing_imu_ || recovery_remaining_ > 0;
+    missing_imu_ = false;
     Timer::Evaluate(
         [&, this]() {
             // 成员变量预分配
@@ -289,15 +297,28 @@ bool LaserMapping::RunSynchronized(const MeasureGroup& input) {
             if (last_update_lidar_end_time_ > 0.0) {
                 dt_scan = std::clamp(measures_.lidar_end_time_ - last_update_lidar_end_time_, 0.05, 0.5);
             }
-            last_update_lidar_end_time_ = measures_.lidar_end_time_;
             // Use spatially-correlated LiDAR observation variance when hardware per-point timestamps
             // provide exact continuous-time deskew; fall back to responsive point-level variance when
             // deskew relies on synthetic azimuth-estimated timestamps.
             const double base_lidar_obs_cov =
                 kf_.ConstantVelocity() ? 0.005 : (has_real_point_timestamps_.load() ? 0.08 : 0.001);
             const double lidar_obs_cov = base_lidar_obs_cov * (0.1 / dt_scan);
-            kf_.Update(ESKF::ObsType::LIDAR, lidar_obs_cov);
-            state_point_ = kf_.GetX();
+            const auto predicted_cov = kf_.GetP();
+            if (!kf_.Update(ESKF::ObsType::LIDAR, lidar_obs_cov)) return;
+            const auto& estimate = kf_.GetX();
+            const double shift = (estimate.pos_ - old_state.pos_).norm();
+            const double angle = (old_state.rot_.inverse() * estimate.rot_).log().norm();
+            // Recovery must be supported by the unchanged local map. A few
+            // incidental neighbors cannot validate an entire scan.
+            if (effect_feat_num_ < 6 || (degraded && (effect_feat_num_ < std::max(25, cur_pts / 12) ||
+                shift > 3.0 || angle > 0.45 || estimate.vel_.norm() > 12.0))) {
+                kf_.ChangeX(old_state);
+                kf_.ChangeP(predicted_cov);
+                return;
+            }
+            accepted = true;
+            last_update_lidar_end_time_ = measures_.lidar_end_time_;
+            state_point_ = estimate;
 
             if (keep_first_imu_estimation_ && all_keyframes_.size() < 5 &&
                 (old_state.rot_.inverse() * state_point_.rot_).log().norm() > 0.3 * M_PI / 180) {
@@ -317,6 +338,18 @@ bool LaserMapping::RunSynchronized(const MeasureGroup& input) {
             pos_lidar_ = state_point_.pos_ + state_point_.rot_ * state_point_.offset_t_lidar_;
         },
         "IEKF Solve and Update");
+
+    if (!accepted) {
+        LOG(WARNING) << "LIO rejected observation, matches=" << effect_feat_num_ << "/" << cur_pts;
+        recovery_remaining_ = 2;
+        return false;
+    }
+    if (recovery_remaining_ > 0) {
+        --recovery_remaining_;
+        LOG(INFO) << "LIO recovery: confirmations remaining=" << recovery_remaining_
+                  << ", matches=" << effect_feat_num_ << "/" << cur_pts;
+        if (recovery_remaining_) return false;
+    }
 
     if (has_last_map_pos_) {
         const double step = (state_point_.pos_ - last_map_pos_).norm();
@@ -394,6 +427,17 @@ bool LaserMapping::RunSynchronized(const MeasureGroup& input) {
     return true;
 }
 
+void LaserMapping::PredictLatest(const IMU &imu) {
+    const double dt = imu.timestamp - kf_imu_.GetX().timestamp_;
+    if (dt <= 0.0) return;
+    if (dt > ImuProcess::kMaxImuStep) {
+        kf_imu_.PredictGap(dt, Vec3d::Zero());
+    } else {
+        kf_imu_.Predict(dt, p_imu_->Q_, imu.angular_velocity, imu.linear_acceleration);
+    }
+    kf_imu_.SetTime(imu.timestamp);
+}
+
 void LaserMapping::UpdateIMUPrediction() {
     // Seed prediction from an initialized scan state, including the first scan.
     kf_imu_ = kf_;
@@ -401,11 +445,7 @@ void LaserMapping::UpdateIMUPrediction() {
     // from the preceding IMU timestamp would integrate that partial span twice.
     kf_imu_.SetTime(lidar_end_time_);
     for (const auto &imu : imu_buffer_) {
-        const double dt = imu->timestamp - kf_imu_.GetX().timestamp_;
-        if (dt > 0) {
-            kf_imu_.Predict(dt, p_imu_->Q_, imu->angular_velocity, imu->linear_acceleration);
-            kf_imu_.SetTime(imu->timestamp);
-        }
+        PredictLatest(*imu);
     }
 }
 
@@ -562,7 +602,7 @@ bool LaserMapping::SyncPackages() {
         lidar_pushed_ = false;
         LOG(ERROR) << "LiDAR synchronization queue overflow: check IMU input and timestamps";
     }
-    if (lidar_buffer_.empty() || imu_buffer_.empty()) {
+    if (lidar_buffer_.empty()) {
         return false;
     }
 
@@ -607,21 +647,14 @@ bool LaserMapping::SyncPackages() {
         lidar_pushed_ = true;
     }
 
-    if (last_timestamp_imu_ < lidar_end_time_) {
-        return false;
-    }
+    // Allow normal transport skew. Once two newer scans have arrived,
+    // continue on real LiDAR geometry even if the IMU stream has stalled.
+    const bool can_coast = p_imu_->IsIMUInited() && lidar_buffer_.size() >= 3;
+    if ((imu_buffer_.empty() || last_timestamp_imu_ < lidar_end_time_) && !can_coast) return false;
 
-    /*** push imu_ data, and pop from imu_ buffer ***/
-    double imu_time = imu_buffer_.front()->timestamp;
     measures_.imu_.clear();
-    while ((!imu_buffer_.empty()) && (imu_time < lidar_end_time_)) {
-        imu_time = imu_buffer_.front()->timestamp;
-        if (imu_time > lidar_end_time_) {
-            break;
-        }
-
+    while (!imu_buffer_.empty() && imu_buffer_.front()->timestamp <= lidar_end_time_) {
         measures_.imu_.push_back(imu_buffer_.front());
-
         imu_buffer_.pop_front();
     }
 

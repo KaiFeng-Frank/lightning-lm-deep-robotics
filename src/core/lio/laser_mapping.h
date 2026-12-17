@@ -127,6 +127,7 @@ class LaserMapping {
     /// 创建关键帧
     void MakeKF(bool is_backbone = true);
     void UpdateIMUPrediction();
+    void PredictLatest(const IMU &imu);
 
    private:
     Options options_;
@@ -198,6 +199,9 @@ class LaserMapping {
     int effect_feat_num_ = 0, frame_num_ = 0;
 
     double last_lidar_time_ = 0;
+    double last_scan_end_ = -1.0;
+    bool missing_imu_ = false;
+    int recovery_remaining_ = 0;
     double cumulative_path_len_ = 0.0;
     Vec3d last_map_pos_ = Vec3d::Zero();
     bool has_last_map_pos_ = false;

@@ -12,6 +12,7 @@
 #include "wrapper/ros_utils.h"
 #include "wrapper/online_visualization.h"
 #include "utils/console.h"
+#include "utils/timer.h"
 #include "wrapper/slam_recorder.h"
 
 #include <yaml-cpp/yaml.h>
@@ -157,6 +158,7 @@ SlamSystem::~SlamSystem() {
         lc_->WaitUntilIdle();
         lc_->Finalize();
     }
+    Timer::PrintAll();
     if (ui_) {
         ui_->Quit();
     }

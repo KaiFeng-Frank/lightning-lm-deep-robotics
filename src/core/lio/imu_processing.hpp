@@ -38,6 +38,8 @@ class ImuProcess {
 
     void Process(const MeasureGroup &meas, ESKF &kf_state, CloudPtr &scan);
 
+    static constexpr double kMaxImuStep = 0.05;
+    bool HadImuGap() const { return had_imu_gap_; }
     bool IsIMUInited() const { return imu_need_init_ == false; }
     void SetUseIMUFilter(bool enabled) { use_imu_filter_ = enabled; }
     bool UseIMUFilter() const { return use_imu_filter_; }
@@ -81,6 +83,7 @@ class ImuProcess {
 
     double last_lidar_end_time_ = 0.0;
     int init_iter_num_ = 1;
+    bool had_imu_gap_ = false;
     bool b_first_frame_ = true;
     bool imu_need_init_ = true;
 
@@ -203,7 +206,6 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
         }
     }
 
-    const double &imu_end_time = v_imu.back().timestamp;
     const double &pcl_beg_time = meas.lidar_begin_time_;
     const double &pcl_end_time = meas.lidar_end_time_;
 
@@ -270,12 +272,38 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
         }
     };
 
+    auto bridge_gap = [&](double end) {
+        const double start = pose_history_.back().offset_time;
+        const double duration = end - start;
+        if (duration <= 0.0) return;
+        had_imu_gap_ = true;
+        has_valid_imu_step = false;
+        LOG(WARNING) << "IMU coverage gap " << duration << " s, using motion prior";
+        // Never integrate a single body-rate spike over a long outage. Split
+        // near scan start to keep the deskew interpolation local in time.
+        angvel_last_.setZero();
+        acc_s_last_.setZero();
+        auto advance = [&](double t) {
+            kf_state.PredictGap(t - pose_history_.back().offset_time, angvel_last_);
+            imu_state = kf_state.GetX();
+            pose_history_.emplace_back(t, acc_s_last_, angvel_last_, imu_state.vel_, imu_state.pos_,
+                                       imu_state.rot_.matrix());
+        };
+        if (start < pcl_beg_time && pcl_beg_time < end) advance(pcl_beg_time);
+        advance(end);
+    };
+
     for (size_t i = 0; i + 1 < v_imu.size(); ++i) {
         const auto &head = v_imu[i];
         const auto &tail = v_imu[i + 1];
 
         if (tail.timestamp <= last_lidar_end_time_) {
             continue;
+        }
+
+        if (tail.timestamp - head.timestamp > kMaxImuStep) {
+            bridge_gap(tail.timestamp);
+            continue;  // Integrate the remaining, genuinely observed intervals.
         }
 
         angvel_avr = 0.5 * (head.angular_velocity + tail.angular_velocity);
@@ -295,12 +323,6 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
         acc = acc_avr;
         gyro = angvel_avr;
         has_valid_imu_step = true;
-
-        if (dt > 0.5) {
-            LOG(ERROR) << "get abnormal dt: " << dt;
-            kf_state.SetTime(head.timestamp);
-            break;
-        }
 
         predict_substepped(dt, gyro, acc);
 
@@ -323,18 +345,17 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
     const double t_last_prop = pose_history_.back().offset_time;
     if (pcl_end_time > t_last_prop) {
         dt = pcl_end_time - t_last_prop;
-        if (dt < 0.5 && has_valid_imu_step) {
+        if (dt <= kMaxImuStep && has_valid_imu_step) {
             predict_substepped(dt, gyro, acc);
             imu_state = kf_state.GetX();
             pose_history_.emplace_back(pcl_end_time, acc_s_last_, angvel_last_, imu_state.vel_, imu_state.pos_,
                                        imu_state.rot_.matrix());
-        } else if (dt < 0.5) {
-            // No fresh IMU step inside this scan; propagate with last known gyro/acc if tiny gap
-            pose_history_.emplace_back(pcl_end_time, acc_s_last_, angvel_last_, imu_state.vel_, imu_state.pos_,
-                                       imu_state.rot_.matrix());
+        } else {
+            bridge_gap(pcl_end_time);
         }
     }
 
+    kf_state.SetTime(pcl_end_time);
     imu_state = kf_state.GetX();
     last_pred_pos_ = imu_state.pos_;
     last_pred_rot_ = imu_state.rot_.matrix();
@@ -395,11 +416,13 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
 }
 
 inline void ImuProcess::Process(const MeasureGroup &meas, ESKF &kf_state, CloudPtr &scan) {
-    if (meas.imu_.empty()) {
-        return;
-    }
-
+    // Earlier clouds may be owned by keyframes. Detach, never clear their points.
+    scan.reset();
+    had_imu_gap_ = false;
+    if (!meas.scan_ || !std::isfinite(meas.lidar_end_time_) ||
+        (last_lidar_end_time_ > 0 && meas.lidar_end_time_ <= last_lidar_end_time_)) return;
     if (imu_need_init_) {
+        if (meas.imu_.empty()) return;
         /// The very first lidar frame
         IMUInit(meas, kf_state, init_iter_num_);
 

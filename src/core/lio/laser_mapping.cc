@@ -212,6 +212,7 @@ bool LaserMapping::RunSynchronized(const MeasureGroup& input) {
     if (scan_gap > 0.45) {
         LOG(WARNING) << "LiDAR coverage gap " << scan_gap << " s, missing IMU=" << missing_imu_;
         recovery_remaining_ = 2;
+        gap_needs_seed_ = true;
     }
 
     /// the first scan
@@ -253,12 +254,6 @@ bool LaserMapping::RunSynchronized(const MeasureGroup& input) {
     // LOG(INFO) << "LIO get cloud at beg: " << std::setprecision(14) << measures_.lidar_begin_time_
     //           << ", end: " << measures_.lidar_end_time_;
 
-    if (last_lidar_time_ > 0 && (measures_.lidar_begin_time_ - last_lidar_time_) > 0.5) {
-        LOG(ERROR) << "检测到雷达断流，时长：" << (measures_.lidar_begin_time_ - last_lidar_time_);
-    }
-
-    last_lidar_time_ = measures_.lidar_begin_time_;
-
     flg_EKF_inited_ = (measures_.lidar_begin_time_ - first_lidar_time_) >= fasterlio::INIT_TIME;
 
     /// downsample
@@ -281,6 +276,10 @@ bool LaserMapping::RunSynchronized(const MeasureGroup& input) {
     scan_down_world_->resize(cur_pts);
     nearest_points_.resize(cur_pts);
 
+    if (gap_needs_seed_ && trusted_scan_) {
+        Timer::Evaluate([&] { RecoverScan(missing_imu_); }, "Gap registration");
+        gap_needs_seed_ = false;
+    }
     bool accepted = false;
     const bool degraded = missing_imu_ || recovery_remaining_ > 0;
     missing_imu_ = false;
@@ -351,6 +350,8 @@ bool LaserMapping::RunSynchronized(const MeasureGroup& input) {
         if (recovery_remaining_) return false;
     }
 
+    trusted_scan_ = scan_down_body_;
+    trusted_state_ = state_point_;
     if (has_last_map_pos_) {
         const double step = (state_point_.pos_ - last_map_pos_).norm();
         if (std::isfinite(step) && step < 5.0) {

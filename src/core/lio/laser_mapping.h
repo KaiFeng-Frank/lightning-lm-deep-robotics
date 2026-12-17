@@ -128,6 +128,7 @@ class LaserMapping {
     void MakeKF(bool is_backbone = true);
     void UpdateIMUPrediction();
     void PredictLatest(const IMU &imu);
+    void RecoverScan(bool missing_imu);
 
    private:
     Options options_;
@@ -198,10 +199,12 @@ class LaserMapping {
     int scan_num_ = 0;
     int effect_feat_num_ = 0, frame_num_ = 0;
 
-    double last_lidar_time_ = 0;
     double last_scan_end_ = -1.0;
     bool missing_imu_ = false;
     int recovery_remaining_ = 0;
+    bool gap_needs_seed_ = false;
+    CloudPtr trusted_scan_;
+    NavState trusted_state_;
     double cumulative_path_len_ = 0.0;
     Vec3d last_map_pos_ = Vec3d::Zero();
     bool has_last_map_pos_ = false;

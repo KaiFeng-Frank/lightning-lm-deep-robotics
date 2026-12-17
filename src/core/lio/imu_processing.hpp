@@ -303,7 +303,9 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
             continue;
         }
 
-        if (tail.timestamp - head.timestamp > kMaxImuStep) {
+        if (tail.timestamp - head.timestamp > kMaxImuStep &&
+            (tail.timestamp - pose_history_.back().offset_time > kMaxImuStep ||
+             pose_history_.back().offset_time - head.timestamp > kMaxImuStep)) {
             bridge_gap(tail.timestamp);
             continue;  // Integrate the remaining, genuinely observed intervals.
         }
@@ -347,7 +349,7 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
     const double t_last_prop = pose_history_.back().offset_time;
     if (pcl_end_time > t_last_prop) {
         dt = pcl_end_time - t_last_prop;
-        if (dt <= 0.05 && has_valid_imu_step) {
+        if (dt <= kMaxImuStep && has_valid_imu_step) {
             predict_substepped(dt, gyro, acc);
             imu_state = kf_state.GetX();
             pose_history_.emplace_back(pcl_end_time, acc_s_last_, angvel_last_, imu_state.vel_, imu_state.pos_,

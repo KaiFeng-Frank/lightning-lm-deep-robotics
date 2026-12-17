@@ -504,7 +504,7 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
             ndt.setInputSource(src);
             if (StopRegistration()) return AlignResult();
             ndt.align(*output, T_cur);
-            if (StopRegistration()) return AlignResult();
+            if (StopRegistration() || (live && ndt.getFinalNumIteration() > 10)) return AlignResult();
 
             Mat4f next_T = ndt.getFinalTransformation();
             if (!next_T.allFinite()) {

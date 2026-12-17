@@ -38,7 +38,9 @@ class ImuProcess {
 
     void Process(const MeasureGroup &meas, ESKF &kf_state, CloudPtr &scan);
 
-    static constexpr double kMaxImuStep = 0.05;
+    // For short intervals bracketed by real samples preserve substepped
+    // integration (up to one scan). Longer intervals need a motion prior.
+    static constexpr double kMaxImuStep = 0.10;
     bool HadImuGap() const { return had_imu_gap_; }
     bool IsIMUInited() const { return imu_need_init_ == false; }
     void SetUseIMUFilter(bool enabled) { use_imu_filter_ = enabled; }
@@ -345,7 +347,7 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
     const double t_last_prop = pose_history_.back().offset_time;
     if (pcl_end_time > t_last_prop) {
         dt = pcl_end_time - t_last_prop;
-        if (dt <= kMaxImuStep && has_valid_imu_step) {
+        if (dt <= 0.05 && has_valid_imu_step) {
             predict_substepped(dt, gyro, acc);
             imu_state = kf_state.GetX();
             pose_history_.emplace_back(pcl_end_time, acc_s_last_, angvel_last_, imu_state.vel_, imu_state.pos_,

@@ -9,6 +9,8 @@
 #include <chrono>
 #include <cmath>
 #include <limits>
+#include <map>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -50,6 +52,43 @@ constexpr int kPcmMinKfSep = 3;
 constexpr int kPcmMaxKfSep = 45;
 constexpr size_t kMaxSaveAttempts = 64;
 constexpr auto kSaveRegistrationBudget = std::chrono::seconds(120);
+
+// Compare lower surfaces only where the two submaps overlap horizontally.
+// This supplies an initial translation, never a height measurement in the graph.
+std::optional<Vec3d> SurfaceShift(const PointCloudType& target, const PointCloudType& source, const Vec3d& up) {
+    const Mat3d level = Quatd::FromTwoVectors(up, Vec3d::UnitZ()).toRotationMatrix();
+    using Cell = std::pair<int, int>;
+    auto cells = [&](const PointCloudType& cloud) {
+        std::map<Cell, std::vector<double>> bins;
+        for (const auto& pt : cloud) {
+            const Vec3d p = level * ToVec3d(pt);
+            if (!p.allFinite() || p.head<2>().squaredNorm() > 30.0 * 30.0) continue;
+            bins[{static_cast<int>(std::floor(p.x() / 2)), static_cast<int>(std::floor(p.y() / 2))}].push_back(p.z());
+        }
+        std::map<Cell, double> result;
+        for (auto& [cell, z] : bins) {
+            if (z.size() < 8) continue;
+            std::sort(z.begin(), z.end());
+            // Reject columns with no locally stable lower surface.
+            if (z[z.size() / 3] - z[z.size() / 10] < 0.25) result[cell] = z[z.size() / 5];
+        }
+        return result;
+    };
+    const auto target_cells = cells(target);
+    std::vector<double> shifts;
+    for (const auto& [cell, height] : cells(source)) {
+        auto it = target_cells.find(cell);
+        if (it != target_cells.end()) shifts.emplace_back(it->second - height);
+    }
+    if (shifts.size() < 12) return std::nullopt;
+    std::sort(shifts.begin(), shifts.end());
+    const double median = shifts[shifts.size() / 2];
+    const auto support = std::count_if(shifts.begin(), shifts.end(),
+                                       [&](double d) { return std::abs(d - median) < 0.45; });
+    if (support < 12 || support < 0.6 * shifts.size()) return std::nullopt;
+    LOG(INFO) << "lc shared surfaces: shift=" << median << ", support=" << support << "/" << shifts.size();
+    return up * median;
+}
 
 SE3 Matrix4fToSE3(const Mat4f& T_in, bool* ok) {
     Mat4d T = T_in.cast<double>();
@@ -413,19 +452,24 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
         res.T_12 = T_cand;
         res.score_1m = score_1m;
 
+        auto rejected = [&](const char* reason) {
+            if (!live) LOG(INFO) << "lc geometric gate: " << reason << ", score=" << score_1m
+                                 << ", overlap=" << res.inlier_ratio << ", median=" << res.median_dist;
+            return res;
+        };
         // Sanity 1: aligned keyframe pair must physically overlap (not > 25 m apart).
         if (T_cand.translation().head<2>().norm() > kMaxAlignedPairDist) {
-            return res;
+            return rejected("distance");
         }
         // Sanity 2: correction magnitude must remain within plausible LIO drift bound.
         SE3 corr = T_12_init.inverse() * T_cand;
         if (corr.translation().norm() > max_corr_trans) {
-            return res;
+            return rejected("translation");
         }
         const double max_corr_rot_deg = std::clamp(5.0 + 0.015 * path_len, 8.0, 18.0);
         const double corr_rot_deg = corr.so3().log().norm() * 180.0 / M_PI;
         if (corr_rot_deg > max_corr_rot_deg) {
-            return res;
+            return rejected("rotation");
         }
 
         // Sanity 3: gravity-aligned tilt consistency (roll/pitch cannot jump wildly in IMU-aided LIO).
@@ -434,7 +478,7 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
         double cos_tilt = std::clamp(up_pred.normalized().dot(up_cur.normalized()), -1.0, 1.0);
         res.tilt_deg = std::acos(cos_tilt) * 180.0 / M_PI;
         if (res.tilt_deg > kMaxTiltDeltaDeg) {
-            return res;
+            return rejected("tilt");
         }
 
         CloudPtr src_aligned(new PointCloudType);
@@ -466,6 +510,7 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
 
         res.valid = std::isfinite(score_1m) && score_1m > options_.ndt_score_th_ &&
                     res.inlier_ratio >= kMinInlierRatio && res.median_dist <= kMaxMedianInlierDist;
+        if (!res.valid) return rejected("overlap or residual");
         return res;
     };
 
@@ -519,6 +564,7 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
         }
 
         if (!converged_1m || !std::isfinite(score_1m) || score_1m <= options_.ndt_score_th_) {
+            if (!live) LOG(INFO) << "lc NDT gate: converged=" << converged_1m << ", score=" << score_1m;
             return AlignResult();
         }
 
@@ -619,6 +665,23 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
             if (std::abs(dz) >= 0.5 && std::abs(dz) <= 12.0) {
                 T_12_z.translation().z() += dz;
                 has_z_shift = true;
+            }
+        }
+    }
+
+    if (!best.valid && !StopRegistration()) {
+        // Work along measured gravity, including when the map axes are tilted.
+        const Vec3d gravity = kf1->GetState().grav_.vec_;
+        if (gravity.allFinite() && gravity.norm() > 1e-3) {
+            const Vec3d up = kf1->GetLIOPose().so3().inverse() * (-gravity.normalized());
+            PointCloudType src_projected;
+            pcl::transformPointCloud(*src_verify, src_projected, T_12_init.matrix());
+            const auto shift = SurfaceShift(*tgt_verify, src_projected, up);
+            if (shift && shift->norm() >= 0.5 && shift->norm() <= max_corr_trans) {
+                SE3 seed = T_12_init;
+                seed.translation() += *shift;
+                AlignResult shared = run_ndt_schedule({5.0, 2.5, 1.0}, seed);
+                if (shared.valid) best = shared;
             }
         }
     }
@@ -724,6 +787,7 @@ bool LoopClosing::FindConsistentPendingPeer(const LoopCandidate& c, LoopCandidat
         SE3 cycle = p.Tij_.inverse() * T_p1_c1 * c.Tij_ * T_p2_c2.inverse();
         double cyc_t = cycle.translation().norm();
         double cyc_r_deg = cycle.so3().log().norm() * 180.0 / M_PI;
+        LOG(INFO) << "lc PCM residual: translation=" << cyc_t << ", rotation_deg=" << cyc_r_deg;
         if (cyc_t <= kPcmMaxTransErr && cyc_r_deg <= kPcmMaxRotErrDeg) {
             if (matched_peer) {
                 *matched_peer = p;

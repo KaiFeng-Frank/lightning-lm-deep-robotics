@@ -61,12 +61,17 @@ void LaserMapping::RecoverScan(bool missing_imu) {
         double overlap;
     };
     std::vector<Seed> seeds;
+    const Vec3d travel_estimate = anchor.so3().inverse() * (scan_velocity_ * elapsed);
     auto quality = [&](const SE3& guess, double radius, size_t samples) {
         const double turn = (prior.so3().inverse() * guess.so3()).log().norm();
-        return score(guess, radius, samples) / (1.0 + 0.15 * turn * turn);
+        // Repetitive structures can give similar overlap at different ranges.
+        // Favor consistency with recent speed while allowing turns and stops.
+        const double scale = std::max(0.8, 0.4 * travel_estimate.norm());
+        const double mismatch = (guess.translation().norm() - travel_estimate.norm()) / scale;
+        const double penalty = missing_imu ? 0.25 * mismatch * mismatch : 0.0;
+        return score(guess, radius, samples) / (1.0 + 0.15 * turn * turn + penalty);
     };
     auto add = [&](const SE3& guess) { seeds.push_back({guess, quality(guess, 1.0, 300)}); };
-    const Vec3d travel_estimate = anchor.so3().inverse() * (scan_velocity_ * elapsed);
     add(prior);
     add(SE3(prior.so3(), travel_estimate));
     if (missing_imu && elapsed > 0.6) {
@@ -88,7 +93,7 @@ void LaserMapping::RecoverScan(bool missing_imu) {
     }
     std::sort(seeds.begin(), seeds.end(), [](const Seed& a, const Seed& b) { return a.overlap > b.overlap; });
     SE3 best = prior;
-    const double initial_score = score(prior, 0.5, 1000);
+    const double initial_score = quality(prior, 0.5, 1000);
     double best_score = initial_score;
     for (size_t s = 0; s < std::min<size_t>(seeds.size(), 8); ++s) {
         SE3 pose = seeds[s].pose;

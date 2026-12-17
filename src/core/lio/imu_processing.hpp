@@ -274,7 +274,7 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
         }
     };
 
-    auto bridge_gap = [&](double end) {
+    auto bridge_gap = [&](double end, const Vec3d& rate) {
         const double start = pose_history_.back().offset_time;
         const double duration = end - start;
         if (duration <= 0.0) return;
@@ -283,7 +283,7 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
         LOG(WARNING) << "IMU coverage gap " << duration << " s, using motion prior";
         // Never integrate a single body-rate spike over a long outage. Split
         // near scan start to keep the deskew interpolation local in time.
-        angvel_last_.setZero();
+        angvel_last_ = rate;
         acc_s_last_.setZero();
         auto advance = [&](double t) {
             kf_state.PredictGap(t - pose_history_.back().offset_time, angvel_last_);
@@ -306,7 +306,17 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
         if (tail.timestamp - head.timestamp > kMaxImuStep &&
             (tail.timestamp - pose_history_.back().offset_time > kMaxImuStep ||
              pose_history_.back().offset_time - head.timestamp > kMaxImuStep)) {
-            bridge_gap(tail.timestamp);
+            // Short outages can span a turn. Interpolate gyro only between
+            // nearby samples, without integrating unobserved acceleration.
+            const double span = tail.timestamp - head.timestamp;
+            const double alpha = std::clamp((pose_history_.back().offset_time - head.timestamp) / span, 0.0, 1.0);
+            Vec3d rate = Vec3d::Zero();
+            if (span <= 0.5) {
+                rate = (0.5 * (1 - alpha)) * head.angular_velocity +
+                       (0.5 * (1 + alpha)) * tail.angular_velocity - kf_state.GetX().bg_;
+                if (!rate.allFinite() || rate.norm() > 4.0) rate.setZero();
+            }
+            bridge_gap(tail.timestamp, rate);
             continue;  // Integrate the remaining, genuinely observed intervals.
         }
 
@@ -355,7 +365,10 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
             pose_history_.emplace_back(pcl_end_time, acc_s_last_, angvel_last_, imu_state.vel_, imu_state.pos_,
                                        imu_state.rot_.matrix());
         } else {
-            bridge_gap(pcl_end_time);
+            Vec3d rate = Vec3d::Zero();
+            if (pcl_end_time - v_imu.back().timestamp <= kMaxImuStep && angvel_last_.norm() < 4.0)
+                rate = angvel_last_;
+            bridge_gap(pcl_end_time, rate);
         }
     }
 

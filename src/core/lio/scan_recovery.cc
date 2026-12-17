@@ -66,7 +66,9 @@ void LaserMapping::RecoverScan(bool missing_imu) {
         return score(guess, radius, samples) / (1.0 + 0.15 * turn * turn);
     };
     auto add = [&](const SE3& guess) { seeds.push_back({guess, quality(guess, 1.0, 300)}); };
+    const Vec3d travel_estimate = anchor.so3().inverse() * (scan_velocity_ * elapsed);
     add(prior);
+    add(SE3(prior.so3(), travel_estimate));
     if (missing_imu && elapsed > 0.6) {
         const int turns = std::min(12, static_cast<int>(std::ceil(elapsed * 4)));
         for (int step = -turns; step <= turns; ++step) {
@@ -75,7 +77,8 @@ void LaserMapping::RecoverScan(bool missing_imu) {
             const Vec3d travel = SO3::exp(0.5 * yaw) * prior.translation();
             add(SE3(rotation, travel));
             add(SE3(rotation, SO3::exp(0.85 * yaw) * prior.translation()));
-            add(SE3(rotation, 0.5 * travel));
+            add(SE3(rotation, SO3::exp(0.5 * yaw) * travel_estimate));
+            add(SE3(rotation, SO3::exp(yaw) * travel_estimate));
         }
     } else if (elapsed > 1.0) {
         // An inertial attitude can remain reliable after translation drifts.
@@ -130,7 +133,7 @@ void LaserMapping::RecoverScan(bool missing_imu) {
     if (best_score < 0.20 || best_score <= initial_score + 0.02) return;
     const SO3 correction = (anchor * best).so3() * state.rot_.inverse();
     if (missing_imu) {
-        state.vel_ = correction * state.vel_;
+        state.vel_ = 0.5 * (correction * state.vel_) + 0.5 * (anchor.so3() * best.translation()) / elapsed;
     } else {
         state.vel_ += 2.0 * (anchor.so3() * (best.translation() - prior.translation())) / elapsed;
     }

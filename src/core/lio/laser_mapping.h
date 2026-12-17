@@ -205,6 +205,7 @@ class LaserMapping {
     bool gap_needs_seed_ = false;
     CloudPtr trusted_scan_;
     NavState trusted_state_;
+    Vec3d scan_velocity_ = Vec3d::Zero();
     double cumulative_path_len_ = 0.0;
     Vec3d last_map_pos_ = Vec3d::Zero();
     bool has_last_map_pos_ = false;

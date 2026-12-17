@@ -343,6 +343,19 @@ bool LaserMapping::RunSynchronized(const MeasureGroup& input) {
         recovery_remaining_ = 2;
         return false;
     }
+    // Missing acceleration can make the instantaneous velocity unreliable
+    // even after a successful pose correction. Keep a separate scan-derived
+    // velocity for initialization across the next gap, in all three axes.
+    const double observed_dt = state_point_.timestamp_ - trusted_state_.timestamp_;
+    if (trusted_scan_ && observed_dt > 0.01) {
+        const Vec3d measured = (state_point_.pos_ - trusted_state_.pos_) / observed_dt;
+        const double blend = std::clamp(observed_dt / 0.5, 0.1, 1.0);
+        scan_velocity_ += blend * (measured - scan_velocity_);
+        if (degraded) {
+            state_point_.vel_ = 0.75 * measured + 0.25 * state_point_.vel_;
+            kf_.ChangeX(state_point_);
+        }
+    }
     if (recovery_remaining_ > 0) {
         --recovery_remaining_;
         LOG(INFO) << "LIO recovery: confirmations remaining=" << recovery_remaining_

@@ -211,7 +211,7 @@ bool LaserMapping::RunSynchronized(const MeasureGroup& input) {
     missing_imu_ |= p_imu_->HadImuGap();
     if (scan_gap > 0.45) {
         LOG(WARNING) << "LiDAR coverage gap " << scan_gap << " s, missing IMU=" << missing_imu_;
-        recovery_remaining_ = 2;
+        if (recovery_remaining_ == 0) recovery_remaining_ = 2;
         gap_needs_seed_ = true;
     }
 

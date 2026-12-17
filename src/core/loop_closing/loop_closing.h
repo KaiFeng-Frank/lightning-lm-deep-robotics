@@ -76,12 +76,13 @@ class LoopClosing {
     void ComputeLoopCandidates();
 
     /// 计算单个回环候选
-    void ComputeForCandidate(LoopCandidate& c);
+    void ComputeForCandidate(LoopCandidate& c, const SE3* seed = nullptr);
 
     /// 优化位姿
     void PoseOptimization();
     void ApplyLoopConstraints(uint64_t query_id);
     void RefineDeferredLoops();
+    void VerifyPendingRevisit();
     bool StopRegistration();
     bool Live() const { return options_.online_mode_ && !refining_; }
 

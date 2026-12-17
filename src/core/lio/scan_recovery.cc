@@ -116,12 +116,15 @@ void LaserMapping::RecoverScan(bool missing_imu) {
             pose = SE3(SO3::exp(dx.tail<3>()) * pose.so3(), pose.translation() + dx.head<3>());
             if (dx.norm() < 1e-4) break;
         }
+        const Vec3d tilt = pose.so3() * Vec3d::UnitZ();
+        if (tilt.dot(prior.so3() * Vec3d::UnitZ()) < std::cos(10.0 * M_PI / 180.0)) continue;
         const double overlap = quality(pose, 0.5, 1000);
         if (overlap > best_score) {
             best = pose;
             best_score = overlap;
         }
     }
+    LOG(INFO) << "gap prior: " << prior.translation().transpose() << ", rotation=" << prior.so3().log().transpose();
     LOG(INFO) << "gap registration dt=" << elapsed << ", support=" << initial_score << " -> " << best_score
               << ", motion=" << best.translation().transpose() << ", rotation=" << best.so3().log().transpose();
     if (best_score < 0.20 || best_score <= initial_score + 0.02) return;

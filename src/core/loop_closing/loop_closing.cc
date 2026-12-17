@@ -372,7 +372,7 @@ bool LoopClosing::StopRegistration() {
     return false;
 }
 
-void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
+void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c, const SE3* seed) {
     LOG(INFO) << "aligning " << c.idx1_ << " with " << c.idx2_;
     c.ndt_score_ = 0.0;
 
@@ -413,9 +413,9 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
     };
 
     // Balanced submap sizes: target [-10, +10] stride 2 (~+-20 m), causal source [-6, 0] stride 1 (~12 m).
-    const int span = live ? 2 : 10;
+    const int span = live ? 2 : (seed ? 14 : 10);
     CloudPtr submap_kf1 = build_local_submap(kf1_id, -span, span, 2, max_kf1_neighbor);
-    CloudPtr submap_kf2 = build_local_submap(kf2_id, live ? -1 : -6, 0, 1, kf2_id);
+    CloudPtr submap_kf2 = build_local_submap(kf2_id, live ? -1 : (seed ? -2 : -6), 0, 1, kf2_id);
     if (StopRegistration()) return;
 
     if (submap_kf1->size() < 100 || submap_kf2->size() < 50) {
@@ -632,7 +632,9 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
     }
 
     // Hypothesis 1a: direct local fine schedule {2.0, 1.0} + 0.5 m polish.
-    AlignResult best = run_ndt_schedule({2.0, 1.0}, T_12_init);
+    AlignResult best = run_ndt_schedule({2.0, 1.0}, seed ? *seed : T_12_init);
+
+    if (seed && !best.valid) return;
 
     // Hypothesis 1b: vertical Z-drift pre-alignment + fine {2.0, 1.0} + 0.5 m polish.
     // Bridges multi-meter vertical Z drift without blurring XY/yaw at 5 m coarse resolution.
@@ -669,7 +671,7 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
         }
     }
 
-    if (!best.valid && !StopRegistration()) {
+    if (!seed && !best.valid && !StopRegistration()) {
         // Work along measured gravity, including when the map axes are tilted.
         const Vec3d gravity = kf1->GetState().grav_.vec_;
         if (gravity.allFinite() && gravity.norm() > 1e-3) {
@@ -687,7 +689,7 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
     }
 
     const bool need_z_fine =
-        has_z_shift && (!best.valid || best.inlier_ratio < 0.78 || best.median_dist > 0.15 || best.score_1m < 1.8);
+        !seed && has_z_shift && (!best.valid || best.inlier_ratio < 0.78 || best.median_dist > 0.15 || best.score_1m < 1.8);
     if (need_z_fine) {
         AlignResult z_fine = run_ndt_schedule({2.0, 1.0}, T_12_z);
         if (is_better_align(z_fine, best)) {
@@ -701,7 +703,7 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
     // then T_12_z if still not tightly locked.
     const bool need_coarse =
         !best.valid || best.inlier_ratio < 0.72 || best.median_dist > 0.16 || best.score_1m < 1.5;
-    if (need_coarse) {
+    if (!seed && need_coarse) {
         AlignResult coarse = run_ndt_schedule({5.0, 2.5, 1.0}, T_12_init);
         if (is_better_align(coarse, best)) {
             best = coarse;
@@ -1068,8 +1070,50 @@ void LoopClosing::SyncSubKeyframePoses() {
     }
 }
 
+void LoopClosing::VerifyPendingRevisit() {
+    // A strong late match can be left without a PCM peer at shutdown. Use its
+    // transform only as a search seed for another scan group. All geometry,
+    // observability, PCM and graph checks still apply independently.
+    const LoopCandidate anchor = pending_loops_.back();
+    const auto pose = [&](uint64_t i) { return all_keyframes_[i]->GetLIOPose(); };
+    const SE3 correction = pose(anchor.idx1_) * anchor.Tij_ * pose(anchor.idx2_).inverse();
+    for (int offset : {kPcmMinKfSep, 2 * kPcmMinKfSep, 3 * kPcmMinKfSep}) {
+        if (StopRegistration() || anchor.idx2_ <= offset) break;
+        const uint64_t j = anchor.idx2_ - offset;
+        const SE3 predicted = correction * pose(j);
+        uint64_t nearest = 0;
+        double best_dist = kMaxAlignedPairDist;
+        for (uint64_t i = 0; i < j; ++i) {
+            if (j - i < options_.closest_id_th_ ||
+                std::abs(static_cast<int64_t>(i) - static_cast<int64_t>(anchor.idx1_)) > kPcmMaxKfSep) continue;
+            const double distance = (pose(i).translation() - predicted.translation()).norm();
+            if (distance < best_dist && cum_path_len_[j] - cum_path_len_[i] >= 2.5 * std::max(distance, 6.0)) {
+                nearest = i;
+                best_dist = distance;
+            }
+        }
+        if (best_dist >= kMaxAlignedPairDist) continue;
+        const SE3 seed = pose(nearest).inverse() * predicted;
+        LoopCandidate peer(nearest, j);
+        ComputeForCandidate(peer, &seed);
+        if (StopRegistration() || peer.overlap_ < 0.62 || peer.ndt_score_ < 1.5) continue;
+        pending_loops_.push_back(peer);
+        candidates_ = {anchor};
+        ApplyLoopConstraints(anchor.idx2_);
+        if (pending_loops_.empty()) break;
+    }
+}
+
 void LoopClosing::RefineDeferredLoops() {
-    if (deferred_.empty()) return;
+    // A recording may stop between retries. Check the last backbone frame
+    // once, without changing the live retry cadence or duplicating an edge.
+    if (last_kf_ && last_attempt_kf_ != last_kf_ &&
+        (!last_loop_kf_ || last_kf_->GetGraphID() - last_loop_kf_->GetGraphID() > options_.loop_kf_gap_)) {
+        last_attempt_kf_.reset();
+        DetectLoopCandidates();
+        for (const auto& c : candidates_) deferred_.emplace(c.idx1_, c.idx2_);
+    }
+    if (deferred_.empty() && pending_loops_.empty()) return;
 
     // Spend the bounded registration budget on nearby revisits first. Process
     // the selected pairs chronologically so the PCM window stays causal.
@@ -1080,8 +1124,7 @@ void LoopClosing::RefineDeferredLoops() {
         const Vec3d diff = all_keyframes_[i]->GetOptPose().translation() -
                            all_keyframes_[j]->GetOptPose().translation();
         const double distance = diff.head<2>().norm();
-        const double bound = std::max(3.0, 0.035 * (cum_path_len_[j] - cum_path_len_[i]));
-        if (distance <= kMaxAlignedPairDist + bound) ranked.emplace_back(distance, pair);
+        if (distance <= kMaxAlignedPairDist) ranked.emplace_back(distance, pair);
     }
     std::sort(ranked.begin(), ranked.end());
     if (ranked.size() > kMaxSaveAttempts) ranked.resize(kMaxSaveAttempts);
@@ -1106,6 +1149,7 @@ void LoopClosing::RefineDeferredLoops() {
         }
     }
     LOG(INFO) << "lc save: completed " << completed << "/" << ranked.size();
+    if (!pending_loops_.empty() && !StopRegistration()) VerifyPendingRevisit();
     pending_loops_.clear();
     candidates_.clear();
     deferred_.clear();

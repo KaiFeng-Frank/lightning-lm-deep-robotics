@@ -5,6 +5,9 @@
 #ifndef LIGHTNING_LOOP_CLOSING_H
 #define LIGHTNING_LOOP_CLOSING_H
 
+#include <chrono>
+#include <functional>
+#include <set>
 #include "common/keyframe.h"
 #include "common/loop_candidate.h"
 #include "utils/async_message_process.h"
@@ -22,6 +25,7 @@ class LoopClosing {
     struct Options {
         Options() {}
 
+        std::function<double()> sensor_wait_ms_;
         bool verbose_ = true;       // 输出调试信息
         bool online_mode_ = false;  // 切换离线-在线模式
 
@@ -76,6 +80,17 @@ class LoopClosing {
 
     /// 优化位姿
     void PoseOptimization();
+    void ApplyLoopConstraints(uint64_t query_id);
+    void RefineDeferredLoops();
+    bool StopRegistration();
+    bool Live() const { return options_.online_mode_ && !refining_; }
+
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point deadline_ = Clock::time_point::max();
+    std::set<std::pair<uint64_t, uint64_t>> deferred_;
+    bool refining_ = false;
+    bool backlogged_ = false;
+    int threads_ = 1;
 
     double ComputeActiveQuadraticChi2() const;
     bool FindConsistentPendingPeer(const LoopCandidate& c, LoopCandidate* matched_peer) const;

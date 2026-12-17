@@ -44,6 +44,9 @@ bool SlamSystem::Init(const std::string& yaml_path) {
         LOG(INFO) << "slam with loop closing";
         LoopClosing::Options options;
         options.online_mode_ = options_.online_mode_;
+        if (options_.online_mode_) {
+            options.sensor_wait_ms_ = [this] { return sensor_queue_.GetStats().oldest_ms; };
+        }
         lc_ = std::make_shared<LoopClosing>(options);
         lc_->Init(yaml_path);
     }
@@ -143,6 +146,11 @@ bool SlamSystem::Init(const std::string& yaml_path) {
 
 SlamSystem::~SlamSystem() {
     sensor_queue_.Quit();
+    if (options_.online_mode_) {
+        const auto stats = sensor_queue_.GetStats();
+        LOG(INFO) << "sensor queue: high_water=" << stats.high_water << ", dropped=" << stats.dropped
+                  << ", max_wait_ms=" << stats.max_wait_ms;
+    }
     FinishRecording();
     LOG(INFO) << "SLAM input: lidar=" << lidar_messages_ << ", imu=" << imu_messages_;
     if (lc_) {

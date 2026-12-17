@@ -27,6 +27,7 @@
 #include "core/types/vertex_se3.h"
 #include "io/yaml_io.h"
 #include "utils/pointcloud_utils.h"
+#include "utils/cpu_budget.h"
 
 namespace lightning {
 
@@ -47,7 +48,8 @@ constexpr double kPcmMaxTransErr = 0.38;      // strict pairwise cycle consisten
 constexpr double kPcmMaxRotErrDeg = 2.0;
 constexpr int kPcmMinKfSep = 3;
 constexpr int kPcmMaxKfSep = 45;
-constexpr int kNdtNumThreads = 4;
+constexpr size_t kMaxSaveAttempts = 64;
+constexpr auto kSaveRegistrationBudget = std::chrono::seconds(120);
 
 SE3 Matrix4fToSE3(const Mat4f& T_in, bool* ok) {
     Mat4d T = T_in.cast<double>();
@@ -78,6 +80,7 @@ LoopClosing::~LoopClosing() {
 }
 
 void LoopClosing::Init(const std::string yaml_path) {
+    threads_ = MappingThreads();
     /// setup miao (full rebuild on loop events supports SetFixed(true) cleanly with zero stale blocks)
     miao::OptimizerConfig config(miao::AlgorithmType::LEVENBERG_MARQUARDT,
                                  miao::LinearSolverType::LINEAR_SOLVER_SPARSE_EIGEN, false);
@@ -126,7 +129,7 @@ void LoopClosing::Init(const std::string yaml_path) {
     }
 
     if (options_.online_mode_) {
-        LOG(INFO) << "loop closing module is running in online mode";
+        LOG(INFO) << "online loop closing: mapping threads=" << threads_;
         kf_thread_.SetProcFunc([this](Keyframe::Ptr kf) { HandleKF(kf); });
         kf_thread_.SetName("handle loop closure");
         kf_thread_.SetMaxSize(std::numeric_limits<size_t>::max());
@@ -195,12 +198,12 @@ void LoopClosing::HandleKF(Keyframe::Ptr kf) {
 void LoopClosing::DetectLoopCandidates() {
     candidates_.clear();
 
-    const int effective_loop_gap = std::min(options_.loop_kf_gap_, 4);
+    const int effective_loop_gap = Live() ? options_.loop_kf_gap_ : std::min(options_.loop_kf_gap_, 4);
     if (last_loop_kf_ && int(cur_kf_->GetGraphID() - last_loop_kf_->GetGraphID()) <= effective_loop_gap) {
         LOG(INFO) << "skip because last loop kf: " << last_loop_kf_->GetGraphID();
         return;
     }
-    const int effective_retry_gap = std::min(options_.loop_retry_kf_gap_, 3);
+    const int effective_retry_gap = Live() ? options_.loop_retry_kf_gap_ : std::min(options_.loop_retry_kf_gap_, 3);
     if (last_attempt_kf_ && int(cur_kf_->GetGraphID() - last_attempt_kf_->GetGraphID()) < effective_retry_gap) {
         return;
     }
@@ -287,9 +290,21 @@ void LoopClosing::ComputeLoopCandidates() {
         return;
     }
 
-    // pclomp::NDT already parallelizes internally across threads.
+    if (Live()) {
+        deadline_ = Clock::now() + std::chrono::milliseconds(threads_ == 1 ? 30 : 80);
+    }
     for (auto& c : candidates_) {
+        // The realtime pass tries only the closest candidate. Keep the others
+        // (and any incomplete registrations) as IDs, without copying clouds.
+        if (Live() && (&c != &candidates_.front() || StopRegistration())) {
+            deferred_.emplace(c.idx1_, c.idx2_);
+            continue;
+        }
         ComputeForCandidate(c);
+        if (Live() && (StopRegistration() || c.ndt_score_ <= options_.ndt_score_th_)) {
+            c.ndt_score_ = 0;
+            deferred_.emplace(c.idx1_, c.idx2_);
+        }
     }
 
     // 保存成功的候选
@@ -308,10 +323,23 @@ void LoopClosing::ComputeLoopCandidates() {
     candidates_.swap(succ_candidates);
 }
 
+bool LoopClosing::StopRegistration() {
+    if (Clock::now() >= deadline_) return true;
+    if (Live() && options_.sensor_wait_ms_) {
+        const double wait = options_.sensor_wait_ms_();
+        backlogged_ = wait >= (backlogged_ ? 40.0 : 100.0);
+        return backlogged_;
+    }
+    return false;
+}
+
 void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
     LOG(INFO) << "aligning " << c.idx1_ << " with " << c.idx2_;
     c.ndt_score_ = 0.0;
 
+    const bool live = Live();
+    const double path_len = cum_path_len_[c.idx2_] - cum_path_len_[c.idx1_];
+    const double max_corr_trans = std::max(3.0, 0.035 * path_len);
     auto kf1 = all_keyframes_.at(c.idx1_);
     auto kf2 = all_keyframes_.at(c.idx2_);
 
@@ -326,6 +354,7 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
         CloudPtr submap(new PointCloudType);
         const SE3 T_center_inv = all_keyframes_.at(center_id)->GetLIOPose().inverse();
         for (int offset = low_offset; offset <= high_offset; offset += stride) {
+            if (StopRegistration()) break;
             int id = center_id + offset;
             if (id < 0 || id >= static_cast<int>(all_keyframes_.size()) || id > max_allowed_id) {
                 continue;
@@ -345,8 +374,10 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
     };
 
     // Balanced submap sizes: target [-10, +10] stride 2 (~+-20 m), causal source [-6, 0] stride 1 (~12 m).
-    CloudPtr submap_kf1 = build_local_submap(kf1_id, -10, 10, 2, max_kf1_neighbor);
-    CloudPtr submap_kf2 = build_local_submap(kf2_id, -6, 0, 1, kf2_id);
+    const int span = live ? 2 : 10;
+    CloudPtr submap_kf1 = build_local_submap(kf1_id, -span, span, 2, max_kf1_neighbor);
+    CloudPtr submap_kf2 = build_local_submap(kf2_id, live ? -1 : -6, 0, 1, kf2_id);
+    if (StopRegistration()) return;
 
     if (submap_kf1->size() < 100 || submap_kf2->size() < 50) {
         return;
@@ -354,12 +385,12 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
 
     // Initialize from optimized relative pose so prior loop closures warm-start future ones.
     const SE3 T_12_init = kf1->GetOptPose().inverse() * kf2->GetOptPose();
-    const double path_len = cum_path_len_[kf2_id] - cum_path_len_[kf1_id];
-    const double max_corr_trans = std::max(3.0, 0.035 * path_len);
+    LOG(INFO) << "lc initial " << c.idx1_ << "->" << c.idx2_ << " xyz=" << T_12_init.translation().transpose()
+              << ", path=" << path_len << ", max_corr=" << max_corr_trans;
 
     CloudPtr tgt_verify = VoxelGrid(submap_kf1, static_cast<float>(kVerifyVoxelSize));
     CloudPtr src_verify = VoxelGrid(submap_kf2, static_cast<float>(kVerifyVoxelSize));
-    if (tgt_verify->size() < 50 || src_verify->size() < 30) {
+    if (StopRegistration() || tgt_verify->size() < 50 || src_verify->size() < 30) {
         return;
     }
 
@@ -415,7 +446,9 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
         std::vector<float> inlier_dists;
         inlier_dists.reserve(src_aligned->size());
 
+        size_t checked = 0;
         for (const auto& pt : src_aligned->points) {
+            if (++checked % 256 == 0 && StopRegistration()) return res;
             if (!pt.getVector3fMap().allFinite()) {
                 continue;
             }
@@ -436,8 +469,8 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
         return res;
     };
 
-    CloudPtr submap_kf1_base = VoxelGrid(submap_kf1, 0.15f);
-    CloudPtr submap_kf2_base = VoxelGrid(submap_kf2, 0.15f);
+    CloudPtr submap_kf1_base = live ? tgt_verify : VoxelGrid(submap_kf1, 0.15f);
+    CloudPtr submap_kf2_base = live ? src_verify : VoxelGrid(submap_kf2, 0.15f);
     if (submap_kf1_base->size() < 30 || submap_kf2_base->size() < 20) {
         return;
     }
@@ -450,11 +483,13 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
 
         for (double r : res_schedule) {
             NDTType ndt;
-            ndt.setNumThreads(kNdtNumThreads);
+            if (StopRegistration()) return AlignResult();
+            ndt.setNumThreads(live ? std::max(1, threads_ - 1) : threads_);
+            ndt.setAbortPredicate([this] { return StopRegistration(); });
             ndt.setNeighborhoodSearchMethod(pclomp::DIRECT7);
             ndt.setTransformationEpsilon(r <= 1.0 ? 1e-3 : 5e-3);
             ndt.setStepSize(r <= 1.0 ? 0.15 : 0.4);
-            ndt.setMaximumIterations(35);
+            ndt.setMaximumIterations(live ? 10 : 35);
             ndt.setResolution(static_cast<float>(r));
 
             const float leaf = static_cast<float>(std::clamp(r * 0.15, 0.15, 0.5));
@@ -467,7 +502,9 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
             ndt.AddTarget(tgt);
             ndt.ComputeTargetGrids();
             ndt.setInputSource(src);
+            if (StopRegistration()) return AlignResult();
             ndt.align(*output, T_cur);
+            if (StopRegistration()) return AlignResult();
 
             Mat4f next_T = ndt.getFinalTransformation();
             if (!next_T.allFinite()) {
@@ -492,9 +529,10 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
         }
 
         // Fine 0.5 m NDT polish for sub-decimeter Z / pitch / roll / wall accuracy.
-        {
+        if (!live) {
             NDTType ndt_fine;
-            ndt_fine.setNumThreads(kNdtNumThreads);
+            ndt_fine.setNumThreads(threads_);
+            ndt_fine.setAbortPredicate([this] { return StopRegistration(); });
             ndt_fine.setNeighborhoodSearchMethod(pclomp::DIRECT7);
             ndt_fine.setTransformationEpsilon(1e-3);
             ndt_fine.setStepSize(0.1);
@@ -508,6 +546,7 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
                 ndt_fine.ComputeTargetGrids();
                 ndt_fine.setInputSource(src_fine);
                 ndt_fine.align(*output, T_cur);
+                if (StopRegistration()) return AlignResult();
                 bool ok_fine = false;
                 SE3 T_12_fine = Matrix4fToSE3(ndt_fine.getFinalTransformation(), &ok_fine);
                 if (ok_fine && ndt_fine.hasConverged()) {
@@ -531,6 +570,20 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
         if (cand.score_1m > cur.score_1m * 1.10 && cand.median_dist < cur.median_dist) return true;
         return false;
     };
+
+    if (live) {
+        const auto fast = run_ndt_schedule({1.0}, T_12_init);
+        if (fast.valid && fast.inlier_ratio >= 0.72 && fast.median_dist <= 0.16) {
+            const SE3 delta = T_12_init.inverse() * fast.T_12;
+            if (delta.translation().norm() <= kSmallCorrTransTh &&
+                delta.so3().log().norm() <= kSmallCorrRotDegTh * M_PI / 180.0) {
+                c.Tij_ = fast.T_12;
+                c.ndt_score_ = fast.score_1m;
+                c.overlap_ = fast.inlier_ratio;
+            }
+        }
+        return;
+    }
 
     // Hypothesis 1a: direct local fine schedule {2.0, 1.0} + 0.5 m polish.
     AlignResult best = run_ndt_schedule({2.0, 1.0}, T_12_init);
@@ -618,6 +671,7 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
         return;
     }
 
+    if (StopRegistration()) return;
     // Sub-centimeter point-to-plane ICP polish to remove 0.5 m NDT voxel quantization bias.
     const auto icp_res =
         revisit_refine::PolishPointToPlaneICP(submap_kf1_base, submap_kf2_base, best.T_12, kf1->GetOptPose());
@@ -732,8 +786,11 @@ void LoopClosing::PoseOptimization() {
         optimizer_->AddEdge(e);
     }
 
+    ApplyLoopConstraints(cur_kf_->GetGraphID());
+}
+
+void LoopClosing::ApplyLoopConstraints(uint64_t cur_id) {
     // Prune stale pending candidates outside the PCM window.
-    const uint64_t cur_id = cur_kf_->GetGraphID();
     pending_loops_.erase(
         std::remove_if(pending_loops_.begin(), pending_loops_.end(),
                        [cur_id](const LoopCandidate& p) {
@@ -776,7 +833,7 @@ void LoopClosing::PoseOptimization() {
         edge_loops_.emplace_back(e);
 
         optimizer_->InitializeOptimization(0);
-        optimizer_->Optimize(50);
+        optimizer_->Optimize(Live() ? 6 : 50);
 
         bool finite_poses = true;
         for (const auto& vert : kf_vert_) {
@@ -811,7 +868,7 @@ void LoopClosing::PoseOptimization() {
     if (candidates_.empty()) {
         if (options_.optimize_on_every_keyframe_) {
             optimizer_->InitializeOptimization(0);
-            optimizer_->Optimize(50);
+            optimizer_->Optimize(Live() ? 6 : 50);
             updated_poses = true;
         }
     } else {
@@ -824,7 +881,9 @@ void LoopClosing::PoseOptimization() {
             if (corr_t <= kSmallCorrTransTh && corr_r_deg <= kSmallCorrRotDegTh) {
                 if (try_commit_loop(c)) {
                     updated_poses = true;
-                    last_loop_kf_ = cur_kf_;
+                    last_loop_kf_ = all_keyframes_.at(cur_id);
+                } else if (Live()) {
+                    deferred_.emplace(c.idx1_, c.idx2_);
                 }
             } else {
                 // Large correction: require stronger geometric overlap and score in addition to
@@ -842,7 +901,7 @@ void LoopClosing::PoseOptimization() {
                     bool ok_cur = try_commit_loop(c);
                     if (ok_cur) {
                         updated_poses = true;
-                        last_loop_kf_ = cur_kf_;
+                        last_loop_kf_ = all_keyframes_.at(cur_id);
                         // Also try committing its consistent peer for extra geometric rigidity.
                         try_commit_loop(peer);
                         pending_loops_.clear();
@@ -875,7 +934,7 @@ void LoopClosing::PoseOptimization() {
 
         SyncSubKeyframePoses();
 
-        if (loop_cb_) {
+        if (loop_cb_ && !refining_) {
             loop_cb_();
         }
 
@@ -945,12 +1004,58 @@ void LoopClosing::SyncSubKeyframePoses() {
     }
 }
 
+void LoopClosing::RefineDeferredLoops() {
+    if (deferred_.empty()) return;
+
+    // Spend the bounded registration budget on nearby revisits first. Process
+    // the selected pairs chronologically so the PCM window stays causal.
+    using Pair = std::pair<uint64_t, uint64_t>;
+    std::vector<std::pair<double, Pair>> ranked;
+    for (const auto& pair : deferred_) {
+        const auto [i, j] = pair;
+        const Vec3d diff = all_keyframes_[i]->GetOptPose().translation() -
+                           all_keyframes_[j]->GetOptPose().translation();
+        const double distance = diff.head<2>().norm();
+        const double bound = std::max(3.0, 0.035 * (cum_path_len_[j] - cum_path_len_[i]));
+        if (distance <= kMaxAlignedPairDist + bound) ranked.emplace_back(distance, pair);
+    }
+    std::sort(ranked.begin(), ranked.end());
+    if (ranked.size() > kMaxSaveAttempts) ranked.resize(kMaxSaveAttempts);
+    std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) {
+        return a.second.second != b.second.second ? a.second.second < b.second.second : a.first < b.first;
+    });
+
+    LOG(INFO) << "lc save: selected " << ranked.size() << "/" << deferred_.size() << " deferred pairs";
+    refining_ = true;
+    deadline_ = Clock::now() + kSaveRegistrationBudget;
+    size_t completed = 0;
+    for (const auto& item : ranked) {
+        if (StopRegistration()) break;
+        const auto [i, j] = item.second;
+        LoopCandidate candidate(i, j);
+        ComputeForCandidate(candidate);
+        if (StopRegistration()) break;
+        ++completed;
+        if (candidate.ndt_score_ > options_.ndt_score_th_) {
+            candidates_ = {candidate};
+            ApplyLoopConstraints(j);
+        }
+    }
+    LOG(INFO) << "lc save: completed " << completed << "/" << ranked.size();
+    pending_loops_.clear();
+    candidates_.clear();
+    deferred_.clear();
+    deadline_ = Clock::time_point::max();
+    refining_ = false;
+}
+
 void LoopClosing::Finalize() {
     WaitUntilIdle();
     if (all_keyframes_.empty() || finalized_kf_count_ == trajectory_keyframes_.size()) {
         return;
     }
 
+    RefineDeferredLoops();
     bool has_active_loop = false;
     for (const auto& e : edge_loops_) {
         if (e->Level() == 0) {
@@ -968,6 +1073,8 @@ void LoopClosing::Finalize() {
     if (optimizer_ && !kf_vert_.empty()) {
         optimizer_->SetVerbose(false);
         optimizer_->InitializeOptimization(0);
+        std::vector<SE3> previous;
+        for (const auto& vertex : kf_vert_) previous.emplace_back(vertex->Estimate());
         optimizer_->Optimize(150);
         bool finite_poses = true;
         for (const auto& vert : kf_vert_) {
@@ -977,7 +1084,10 @@ void LoopClosing::Finalize() {
                 break;
             }
         }
-        if (finite_poses) {
+        if (!finite_poses) {
+            for (size_t i = 0; i < previous.size(); ++i) kf_vert_[i]->SetEstimate(previous[i]);
+            LOG(ERROR) << "lc finalize nonfinite, restored graph";
+        } else {
             for (auto& vert : kf_vert_) {
                 all_keyframes_[vert->GetId()]->SetOptPose(vert->Estimate());
             }
